@@ -24,6 +24,7 @@ use ratatui::widgets::{
 use ratatui::{Frame, Terminal};
 use std::collections::HashMap;
 use std::io;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -122,6 +123,8 @@ pub struct App {
     dragging_split: bool,
     split_x: u16,
     total_width: u16,
+    last_resized: HashMap<String, (u16, u16)>,
+    key_tx: Option<mpsc::Sender<(String, KeyEvent)>>,
 }
 
 impl App {
@@ -155,6 +158,8 @@ impl App {
             dragging_split: false,
             split_x: 36,
             total_width: 120,
+            last_resized: HashMap::new(),
+            key_tx: None,
         };
         app.refresh()?;
         Ok(app)
@@ -176,11 +181,16 @@ impl App {
         for rec in records {
             let alive = live_tmux.contains_key(&rec.tmux_session);
             if alive && self.preview_size.0 >= 20 && self.preview_size.1 >= 8 {
-                let _ = self.tmux.resize_window(
-                    &rec.tmux_session,
-                    self.preview_size.0,
-                    self.preview_size.1,
-                );
+                let prev_sz = self.last_resized.get(&rec.tmux_session).copied();
+                if prev_sz != Some(self.preview_size) {
+                    let _ = self.tmux.resize_window(
+                        &rec.tmux_session,
+                        self.preview_size.0,
+                        self.preview_size.1,
+                    );
+                    self.last_resized
+                        .insert(rec.tmux_session.clone(), self.preview_size);
+                }
             }
             let screen = if alive {
                 self.tmux
@@ -602,14 +612,43 @@ pub fn run_tui(registry: CliRegistry, tmux: TmuxDriver, store: Store) -> Result<
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = App::new(registry, tmux, store)?;
+    let mut app = App::new(registry, tmux.clone(), store)?;
+    let (key_tx, key_rx) = mpsc::channel::<(String, KeyEvent)>();
+    let (pane_tx, pane_rx) = mpsc::channel::<(String, String)>();
+    app.key_tx = Some(key_tx);
+
+    let worker_tmux = tmux;
+    std::thread::spawn(move || {
+        while let Ok((mut last_sess, key)) = key_rx.recv() {
+            let _ = forward_key_to_tmux(&worker_tmux, &last_sess, key);
+            while let Ok((next_sess, next_key)) = key_rx.try_recv() {
+                let _ = forward_key_to_tmux(&worker_tmux, &next_sess, next_key);
+                last_sess = next_sess;
+            }
+            std::thread::sleep(Duration::from_millis(12));
+            if let Ok(styled) = worker_tmux.capture_pane_styled(&last_sess) {
+                let _ = pane_tx.send((last_sess, styled));
+            }
+        }
+    });
+
     let mut last_tick = Instant::now();
 
     loop {
+        while let Ok((tmux_sess, styled)) = pane_rx.try_recv() {
+            if let Some(sess) = app
+                .sessions
+                .iter_mut()
+                .find(|s| s.record.tmux_session == tmux_sess)
+            {
+                sess.styled_screen = styled;
+            }
+        }
+
         terminal.draw(|f| draw_ui(f, &mut app))?;
 
         let tick_rate = if app.preview_focused {
-            Duration::from_millis(150)
+            Duration::from_millis(250)
         } else {
             Duration::from_millis(800)
         };
@@ -618,40 +657,45 @@ pub fn run_tui(registry: CliRegistry, tmux: TmuxDriver, store: Store) -> Result<
             .unwrap_or_else(|| Duration::from_millis(0));
 
         if event::poll(timeout)? {
-            match event::read()? {
-                Event::Key(key) => {
-                    match handle_key(&mut app, key) {
-                        Ok(Some(attach_target)) => {
-                            // Temporarily leave TUI to attach to tmux pane
-                            disable_raw_mode()?;
-                            execute!(
-                                terminal.backend_mut(),
-                                LeaveAlternateScreen,
-                                DisableMouseCapture
-                            )?;
-                            terminal.show_cursor()?;
+            loop {
+                match event::read()? {
+                    Event::Key(key) => {
+                        match handle_key(&mut app, key) {
+                            Ok(Some(attach_target)) => {
+                                // Temporarily leave TUI to attach to tmux pane
+                                disable_raw_mode()?;
+                                execute!(
+                                    terminal.backend_mut(),
+                                    LeaveAlternateScreen,
+                                    DisableMouseCapture
+                                )?;
+                                terminal.show_cursor()?;
 
-                            let _ = app.tmux.attach_interactive(&attach_target);
+                                let _ = app.tmux.attach_interactive(&attach_target);
 
-                            enable_raw_mode()?;
-                            execute!(
-                                terminal.backend_mut(),
-                                EnterAlternateScreen,
-                                EnableMouseCapture
-                            )?;
-                            terminal.clear()?;
-                            let _ = app.refresh();
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            app.status_msg = format!("Error: {err}");
+                                enable_raw_mode()?;
+                                execute!(
+                                    terminal.backend_mut(),
+                                    EnterAlternateScreen,
+                                    EnableMouseCapture
+                                )?;
+                                terminal.clear()?;
+                                let _ = app.refresh();
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                app.status_msg = format!("Error: {err}");
+                            }
                         }
                     }
+                    Event::Mouse(mouse) => {
+                        handle_mouse(&mut app, mouse);
+                    }
+                    _ => {}
                 }
-                Event::Mouse(mouse) => {
-                    handle_mouse(&mut app, mouse);
+                if !event::poll(Duration::ZERO)? {
+                    break;
                 }
-                _ => {}
             }
         }
 
@@ -969,9 +1013,11 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<Option<String>> {
         }
         if let Some(sess) = app.sessions.get(app.selected_session) {
             if sess.alive {
-                forward_key_to_tmux(&app.tmux, &sess.record.tmux_session, key)?;
-                std::thread::sleep(Duration::from_millis(30));
-                app.refresh()?;
+                if let Some(tx) = &app.key_tx {
+                    let _ = tx.send((sess.record.tmux_session.clone(), key));
+                } else {
+                    forward_key_to_tmux(&app.tmux, &sess.record.tmux_session, key)?;
+                }
                 return Ok(None);
             }
         }
