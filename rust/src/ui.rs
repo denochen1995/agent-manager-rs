@@ -87,6 +87,7 @@ pub enum TreeRow {
 pub struct LiveSession {
     pub record: SessionRecord,
     pub screen: String,
+    pub styled_screen: String,
     pub analysis: PaneAnalysis,
     pub alive: bool,
 }
@@ -188,6 +189,13 @@ impl App {
             } else {
                 String::new()
             };
+            let styled_screen = if alive {
+                self.tmux
+                    .capture_pane_styled(&rec.tmux_session)
+                    .unwrap_or_else(|_| screen.clone())
+            } else {
+                String::new()
+            };
 
             let adapter = self.registry.get(&rec.tool);
             let mut analysis = match (alive, adapter) {
@@ -234,6 +242,7 @@ impl App {
             new_sessions.push(LiveSession {
                 record: rec,
                 screen,
+                styled_screen,
                 analysis,
                 alive,
             });
@@ -1724,22 +1733,30 @@ fn draw_preview_panel(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         Style::default()
     };
-    let raw = if sess.alive {
-        sess.screen.trim_end_matches('\n')
+    let p = if sess.alive {
+        let raw = sess.styled_screen.trim_end_matches('\n');
+        let line_count = raw.lines().count() as u16;
+        let scroll_y = line_count.saturating_sub(inner_h);
+        let styled_text = crate::ansi::parse_ansi_text(raw);
+        Paragraph::new(styled_text)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(border_style)
+                    .title(title),
+            )
+            .scroll((scroll_y, 0))
+            .wrap(Wrap { trim: false })
     } else {
-        "Session has exited. Press [s] to restart or [x] to remove."
+        Paragraph::new("Session has exited. Press [s] to restart or [x] to remove.")
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(border_style)
+                    .title(title),
+            )
+            .wrap(Wrap { trim: false })
     };
-    let line_count = raw.lines().count() as u16;
-    let scroll_y = line_count.saturating_sub(inner_h);
-    let p = Paragraph::new(raw)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(border_style)
-                .title(title),
-        )
-        .scroll((scroll_y, 0))
-        .wrap(Wrap { trim: false });
     f.render_widget(p, area);
 }
 

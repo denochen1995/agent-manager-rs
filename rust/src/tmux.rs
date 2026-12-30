@@ -97,6 +97,11 @@ impl TmuxDriver {
         self.run(&["capture-pane", "-p", "-t", session_name])
     }
 
+    /// Capture ANSI-styled text from the active pane for colored Preview rendering.
+    pub fn capture_pane_styled(&self, session_name: &str) -> Result<String> {
+        self.run(&["capture-pane", "-p", "-e", "-t", session_name])
+    }
+
     pub fn send_key(&self, session_name: &str, key: &str) -> Result<()> {
         self.run(&["send-keys", "-t", session_name, key])?;
         Ok(())
