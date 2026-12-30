@@ -3,7 +3,7 @@ use crate::inbox::{InboxCollector, InboxKind};
 use crate::quota::{collect_provider_quotas, ProviderQuota, SessionUsageSample};
 use crate::status::{analyze_pane, ChoiceAction, PaneAnalysis};
 use crate::store::{ProjectRecord, SessionRecord, Store};
-use crate::tmux::TmuxDriver;
+use crate::tmux::{TmuxControlSender, TmuxDriver};
 use anyhow::Result;
 use chrono::Utc;
 use crossterm::event::{
@@ -24,7 +24,8 @@ use ratatui::widgets::{
 use ratatui::{Frame, Terminal};
 use std::collections::HashMap;
 use std::io;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -617,24 +618,59 @@ pub fn run_tui(registry: CliRegistry, tmux: TmuxDriver, store: Store) -> Result<
     let (pane_tx, pane_rx) = mpsc::channel::<(String, String)>();
     app.key_tx = Some(key_tx);
 
-    let worker_tmux = tmux;
+    let focused_target: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let dirty = Arc::new(AtomicBool::new(false));
+
+    // 1. Dedicated Key-Sender thread using persistent tmux -C control-mode pipe (sub-ms per key)
+    let sender_tmux = tmux.clone();
+    let sender_dirty = Arc::clone(&dirty);
     std::thread::spawn(move || {
-        while let Ok((mut last_sess, key)) = key_rx.recv() {
-            let _ = forward_key_to_tmux(&worker_tmux, &last_sess, key);
+        let mut ctrl = TmuxControlSender::new(sender_tmux);
+        while let Ok((sess, key)) = key_rx.recv() {
+            let _ = forward_key_to_control(&mut ctrl, &sess, key);
             while let Ok((next_sess, next_key)) = key_rx.try_recv() {
-                let _ = forward_key_to_tmux(&worker_tmux, &next_sess, next_key);
-                last_sess = next_sess;
+                let _ = forward_key_to_control(&mut ctrl, &next_sess, next_key);
             }
-            std::thread::sleep(Duration::from_millis(12));
-            if let Ok(styled) = worker_tmux.capture_pane_styled(&last_sess) {
-                let _ = pane_tx.send((last_sess, styled));
+            sender_dirty.store(true, Ordering::Relaxed);
+        }
+    });
+
+    // 2. Dedicated Pane-Capture thread (40ms cadence when Preview is focused, zero UI blocking)
+    let poller_tmux = tmux;
+    let poller_target = Arc::clone(&focused_target);
+    let poller_dirty = Arc::clone(&dirty);
+    std::thread::spawn(move || loop {
+        let target = poller_target.lock().ok().and_then(|g| g.clone());
+        if let Some(sess_name) = target {
+            let was_dirty = poller_dirty.swap(false, Ordering::Relaxed);
+            if was_dirty {
+                std::thread::sleep(Duration::from_millis(8));
             }
+            if let Ok(styled) = poller_tmux.capture_pane_styled(&sess_name) {
+                let _ = pane_tx.send((sess_name, styled));
+            }
+            std::thread::sleep(Duration::from_millis(35));
+        } else {
+            std::thread::sleep(Duration::from_millis(120));
         }
     });
 
     let mut last_tick = Instant::now();
 
     loop {
+        // Update shared focused target for the background pane-capture thread
+        let current_focus = if app.preview_focused && app.active_tab == MainTab::Preview {
+            app.sessions
+                .get(app.selected_session)
+                .filter(|s| s.alive)
+                .map(|s| s.record.tmux_session.clone())
+        } else {
+            None
+        };
+        if let Ok(mut g) = focused_target.lock() {
+            *g = current_focus;
+        }
+
         while let Ok((tmux_sess, styled)) = pane_rx.try_recv() {
             if let Some(sess) = app
                 .sessions
@@ -647,16 +683,13 @@ pub fn run_tui(registry: CliRegistry, tmux: TmuxDriver, store: Store) -> Result<
 
         terminal.draw(|f| draw_ui(f, &mut app))?;
 
-        let tick_rate = if app.preview_focused {
-            Duration::from_millis(250)
+        let poll_wait = if app.preview_focused {
+            Duration::from_millis(16)
         } else {
-            Duration::from_millis(800)
+            Duration::from_millis(100)
         };
-        let timeout = tick_rate
-            .checked_sub(last_tick.elapsed())
-            .unwrap_or_else(|| Duration::from_millis(0));
 
-        if event::poll(timeout)? {
+        if event::poll(poll_wait)? {
             loop {
                 match event::read()? {
                     Event::Key(key) => {
@@ -699,7 +732,12 @@ pub fn run_tui(registry: CliRegistry, tmux: TmuxDriver, store: Store) -> Result<
             }
         }
 
-        if last_tick.elapsed() >= tick_rate {
+        let refresh_interval = if app.preview_focused {
+            Duration::from_millis(2000)
+        } else {
+            Duration::from_millis(800)
+        };
+        if last_tick.elapsed() >= refresh_interval {
             let _ = app.refresh();
             last_tick = Instant::now();
         }
@@ -1804,6 +1842,43 @@ fn draw_preview_panel(f: &mut Frame, app: &mut App, area: Rect) {
             .wrap(Wrap { trim: false })
     };
     f.render_widget(p, area);
+}
+
+fn forward_key_to_control(
+    ctrl: &mut TmuxControlSender,
+    session_name: &str,
+    key: KeyEvent,
+) -> Result<()> {
+    let key_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Enter => {
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                ctrl.send_key(session_name, "S-Enter")?;
+            } else {
+                ctrl.send_key(session_name, "Enter")?;
+            }
+        }
+        KeyCode::Backspace => ctrl.send_key(session_name, "BSpace")?,
+        KeyCode::Tab => ctrl.send_key(session_name, "Tab")?,
+        KeyCode::BackTab => ctrl.send_key(session_name, "BTab")?,
+        KeyCode::Esc => ctrl.send_key(session_name, "Escape")?,
+        KeyCode::Up => ctrl.send_key(session_name, "Up")?,
+        KeyCode::Down => ctrl.send_key(session_name, "Down")?,
+        KeyCode::Left => ctrl.send_key(session_name, "Left")?,
+        KeyCode::Right => ctrl.send_key(session_name, "Right")?,
+        KeyCode::Home => ctrl.send_key(session_name, "Home")?,
+        KeyCode::End => ctrl.send_key(session_name, "End")?,
+        KeyCode::PageUp => ctrl.send_key(session_name, "PageUp")?,
+        KeyCode::PageDown => ctrl.send_key(session_name, "PageDown")?,
+        KeyCode::Delete => ctrl.send_key(session_name, "DC")?,
+        KeyCode::Char(c) if key_ctrl => {
+            let combo = format!("C-{}", c.to_ascii_lowercase());
+            ctrl.send_key(session_name, &combo)?;
+        }
+        KeyCode::Char(c) => ctrl.send_literal_char(session_name, c)?,
+        _ => {}
+    }
+    Ok(())
 }
 
 fn forward_key_to_tmux(tmux: &TmuxDriver, session_name: &str, key: KeyEvent) -> Result<()> {

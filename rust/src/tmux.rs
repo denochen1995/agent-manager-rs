@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 
 #[derive(Debug, Clone)]
 pub struct TmuxDriver {
@@ -158,5 +158,100 @@ impl TmuxDriver {
             bail!("tmux attach-session exited with {status}");
         }
         Ok(())
+    }
+}
+
+/// Persistent tmux control-mode (`tmux -C`) stdin pipe for sub-millisecond key forwarding
+/// without spawning a `tmux` process on every keystroke.
+pub struct TmuxControlSender {
+    driver: TmuxDriver,
+    session: String,
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+}
+
+impl TmuxControlSender {
+    pub fn new(driver: TmuxDriver) -> Self {
+        Self {
+            driver,
+            session: String::new(),
+            child: None,
+            stdin: None,
+        }
+    }
+
+    fn ensure_connected(&mut self, session_name: &str) -> Result<()> {
+        if self.session == session_name && self.stdin.is_some() {
+            return Ok(());
+        }
+        self.disconnect();
+        let mut child = self
+            .driver
+            .cmd(&["-C", "attach-session", "-t", session_name])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("spawning tmux control-mode client")?;
+        let stdin = child.stdin.take();
+        self.session = session_name.to_string();
+        self.child = Some(child);
+        self.stdin = stdin;
+        Ok(())
+    }
+
+    fn disconnect(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = writeln!(stdin, "detach-client");
+            let _ = stdin.flush();
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.session.clear();
+    }
+
+    fn write_cmd(&mut self, session_name: &str, cmd_line: &str) -> Result<()> {
+        self.ensure_connected(session_name)?;
+        if let Some(stdin) = self.stdin.as_mut() {
+            if writeln!(stdin, "{cmd_line}").is_ok() && stdin.flush().is_ok() {
+                return Ok(());
+            }
+        }
+        // Reconnect once if the pipe broke
+        self.disconnect();
+        self.ensure_connected(session_name)?;
+        if let Some(stdin) = self.stdin.as_mut() {
+            writeln!(stdin, "{cmd_line}")?;
+            stdin.flush()?;
+            return Ok(());
+        }
+        bail!("tmux control-mode stdin unavailable")
+    }
+
+    pub fn send_key(&mut self, session_name: &str, key: &str) -> Result<()> {
+        let cmd_line = format!("send-keys -t {session_name} {key}");
+        if self.write_cmd(session_name, &cmd_line).is_err() {
+            self.driver.send_key(session_name, key)?;
+        }
+        Ok(())
+    }
+
+    pub fn send_literal_char(&mut self, session_name: &str, ch: char) -> Result<()> {
+        let mut buf = [0u8; 4];
+        let bytes = ch.encode_utf8(&mut buf).as_bytes();
+        let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let cmd_line = format!("send-keys -t {session_name} -H {}", hex.join(" "));
+        if self.write_cmd(session_name, &cmd_line).is_err() {
+            self.driver.send_literal_char(session_name, ch)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TmuxControlSender {
+    fn drop(&mut self) {
+        self.disconnect();
     }
 }
