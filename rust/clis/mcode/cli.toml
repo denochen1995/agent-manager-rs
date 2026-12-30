@@ -1,0 +1,33 @@
+label = "MiniMax Code"
+command = "mcode"
+icon = "◈"
+fits_height = true
+session_id_flag = "--session-id"
+resume_by_id_command = "mcode --resume {id}"
+fork_command = ""
+resume_picker_command = "mcode --resume"
+revive_command = "mcode --continue"
+catalog_command = ""
+model_args = "-m {model}"
+effort_args = ""
+default_status = "idle"
+activity_cutoff = "(?m)^\\s*[>❯]"
+turn_end = ""
+chrome_line = "^\\s*[╭╮╰╯│─━]+\\s*$"
+trailing_note = ""
+user_echo = "^\\s*[>❯]\\s+(.+?)\\s*$"
+dialog_question = "(?m)^\\s*(.+\\?)\\s*$"
+chrome_block = ""
+limit_line = "(?i)rate limit|quota exceeded|usage limit|insufficient balance|429"
+context_usage = "(?m)context:\\s*(\\d+)%"
+
+rules = [
+  { state = "waiting", pattern = "(?m)\\[(?:y/N|Y/n|y/n)\\]" },
+  { state = "waiting", pattern = "(?m)↑↓.*Enter" },
+  { state = "waiting", pattern = "(?m)^\\s*❯\\s+(?:Yes|No|Allow|Deny|Trust)" },
+  { state = "working", pattern = "(?m)[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\\s+\\S+" },
+  { state = "errored", pattern = "(?im)^\\s*error:\\s+" },
+]
+
+[install]
+unix = "curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash"

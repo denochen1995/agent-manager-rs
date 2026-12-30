@@ -1,0 +1,34 @@
+label = "Kimi Code"
+command = "kimi"
+icon = "🌙"
+fits_height = true
+session_id_flag = ""
+resume_by_id_command = "kimi --session {id}"
+fork_command = "kimi fork {id}"
+resume_picker_command = "kimi --session"
+revive_command = "kimi --continue"
+catalog_command = "kimi acp"
+model_args = "-m {model}"
+effort_args = ""
+default_status = "idle"
+activity_cutoff = "(?m)^\\s*│\\s*>"
+turn_end = "(?m)^\\s*context:\\s*\\d+%"
+chrome_line = "^\\s*[╭╮╰╯│─━]+\\s*$|^\\s*…/.*shift\\+enter: newline|^\\s*context:\\s*\\d+%$|^\\s*No session yet|^\\s*Kimi Code now starts|^\\s*To keep the conversation|^\\s*tmux extended-keys"
+trailing_note = "^\\s*context:\\s*\\d+%"
+user_echo = "^\\s*│\\s*>\\s*(.+?)\\s*$"
+dialog_question = "(?m)^\\s*(Trust this project\\?|.*\\?)\\s*$"
+chrome_block = "^\\s*│\\s*>\\s*$"
+limit_line = "(?i)rate limit|quota exceeded|usage limit|insufficient.*quota|429"
+context_usage = "(?m)context:\\s*(\\d+)%(?:\\s*\\(([^)]+)\\))?"
+
+rules = [
+  { state = "waiting", pattern = "(?m)↑↓ navigate · Enter select" },
+  { state = "waiting", pattern = "(?m)^\\s*❯\\s+\\S+" },
+  { state = "waiting", pattern = "(?m)\\[(?:y/N|Y/n|y/n)\\]" },
+  { state = "working", pattern = "(?m)[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\\s+\\S+" },
+  { state = "working", pattern = "(?im)\\b(thinking|generating|running|executing)\\b.{0,20}\\.\\.\\." },
+  { state = "errored", pattern = "(?im)^\\s*error:\\s+" },
+]
+
+[install]
+unix = "curl -fsSL https://code.kimi.ai/kimi-code/install.sh | bash"
